@@ -29,3 +29,9 @@ __pycache__/
 
 # Local Claude Code project settings (intentionally empty — hooks are global, see CLAUDE.md)
 .claude/
+
+# Identity gate (identity_gate.py) -- TOTP secret and per-session verification state
+.identity_secret
+.identity_state.json
+.identity_state.tmp
+.identity_secret.tmp

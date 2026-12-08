@@ -18,7 +18,14 @@ UserPromptSubmit hook — two things, on different schedules.
    gated, since repeating the same recalled context on every message would
    be noisy and recall() itself has a real cost (embeddings + ChromaDB).
 
-Never blocks: exits 0 on any failure, logs to backlink_errors/.
+3. Identity gate (2026-12-07, see identity_gate.py), on every prompt and
+   before anything else: `unlock <code>` / `lock` prompts are BLOCKED (the
+   only case this hook ever blocks) so the code never reaches the model; every
+   other prompt gets a one-line verified/not-verified status. While a session
+   is unverified, recall() itself drops SENSITIVE_TOPICS -- the hook doesn't
+   need to pass them in.
+
+Never blocks an ordinary prompt: exits 0 on any failure, logs to backlink_errors/.
 """
 
 import os
@@ -96,16 +103,27 @@ def run():
 
     data = json.loads(raw)
     session_id = data.get("session_id", "")
+    prompt = extract_prompt(data)
+
+    sys.path.insert(0, str(HOOK_DIR))
+    import identity_gate
+
+    # Identity gate runs first, on every prompt: `unlock <code>` / `lock` are
+    # blocked outright so they never reach the model's context.
+    gate = identity_gate.handle_prompt(session_id, prompt)
+    if "block" in gate:
+        print(json.dumps({"decision": "block", "reason": gate["block"]}))
+        return
 
     context_parts = [format_time_context()]
+    if gate["context"]:
+        context_parts.append(gate["context"])
 
     if not already_ran_this_session(session_id):
-        prompt = extract_prompt(data)
         if prompt:
             cwd = data.get("cwd", "")
             topic_hint = Path(cwd).name if cwd else None
 
-            sys.path.insert(0, str(HOOK_DIR))
             from memory_store import recall
 
             hits = recall(prompt, n_results=N_RESULTS, topic_hint=topic_hint, exclude_topic=EXCLUDE_TOPICS)
