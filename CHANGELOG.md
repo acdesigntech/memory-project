@@ -2,6 +2,24 @@
 
 Notable changes to this project, newest first. No version tags/releases — this is a live, continuously-evolving personal system, so entries are dated instead.
 
+## 2026-12-07 — Identity gate: verify who's typing before sensitive memory surfaces
+
+Claude can't tell who is at the keyboard, so anyone using the logged-in laptop inherited the whole memory system — and it happened: a family member used the session and got a personal question built from private memory.
+
+### Added
+
+- `identity_gate.py` — TOTP (authenticator-app, RFC 6238, stdlib only) per-session verification. Type `unlock <6-digit code>` to verify the current session, `lock` to drop it. Verification expires after 2h idle (`IDENTITY_IDLE_TIMEOUT` in `local_config.py`). Replay-protected, rate-limited (5 failures / 10 min). `setup` / `status` CLI. Secret and state are gitignored, chmod 600. Inert until `setup` runs, so a fresh clone behaves exactly as before.
+- TOTP over a passphrase deliberately: Claude Code writes every submitted prompt to `~/.claude/history.jsonl`, including hook-blocked ones, so a static passphrase would sit one up-arrow away. An expired code there is worthless.
+
+### Changed
+
+- `recall_hook.py` — runs the gate first on every prompt. `unlock`/`lock` prompts are returned as `decision: block`, so they never reach the model. Every other prompt gets a one-line `[Identity] VERIFIED / NOT VERIFIED` status.
+- `memory_store.py` — `_score_hits()` (shared by `recall()`/`recall_associative()`) and `recall_cold()` drop `SENSITIVE_TOPICS` (`local_config.py`) while the current session is unverified. Enforced in code, not just by instruction, and fails closed if the gate can't load.
+
+### Docs / tests
+
+- `regression_test.py`: new `test_identity_gate()` — RFC test vector, inert-when-unconfigured, unlock/replay/cross-session/idle-expiry/lock, recall + recall_associative filtering, and the real hook subprocess returning a block. Backs up and restores any real secret/state. Full quick suite: 104 passed, 0 failed.
+
 ## 2026-09-09 — Query helper for activity.log
 
 Closed the parking lot's remaining tractable item: `activity.log` was plain-text, append-only, human-eyeball-only, with no way to ask "everything jotted in the last week" or "every purge with `tombstone=True`" without grepping by hand.

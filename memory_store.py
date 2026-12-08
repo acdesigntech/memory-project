@@ -467,6 +467,19 @@ def reject_claim(text: str, reason: str = "", topic_hint: str | None = None, sou
     return doc_id
 
 
+def _identity_locked_topics() -> set[str]:
+    """identity_gate.locked_topics(), imported lazily; fails closed if the gate itself can't load."""
+    try:
+        import identity_gate
+    except Exception:
+        try:
+            from local_config import SENSITIVE_TOPICS
+            return set(SENSITIVE_TOPICS)
+        except ImportError:
+            return set()
+    return identity_gate.locked_topics()
+
+
 def _score_hits(
     query: str,
     fetch_floor: int,
@@ -486,6 +499,12 @@ def _score_hits(
     col = _get_collection()
     if col.count() == 0:
         return []
+
+    # Identity gate (2026-12-07): while the current session isn't verified,
+    # sensitive topics are dropped here, the one choke point shared by recall()
+    # and recall_associative() -- so it holds even when a caller forgets to
+    # pass exclude_topic. See identity_gate.py.
+    exclude_topics = exclude_topics | _identity_locked_topics()
 
     matched_topic = _match_topic(topic_hint) if topic_hint else None
     embedding = _get_model().encode(query, normalize_embeddings=True).tolist()
@@ -886,11 +905,14 @@ def recall_cold(query: str, n_results: int = 3) -> list[dict]:
         include=["documents", "metadatas", "distances"],
     )
 
+    locked = _identity_locked_topics()
     hits = []
     for doc_id, doc, meta, distance in zip(
         raw["ids"][0], raw["documents"][0], raw["metadatas"][0], raw["distances"][0]
     ):
         if not meta.get("archived"):
+            continue
+        if meta["topic"] in locked:
             continue
         similarity = 1.0 - distance
         if similarity < COLD_REVIVAL_THRESHOLD:

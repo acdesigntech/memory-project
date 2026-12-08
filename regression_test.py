@@ -852,6 +852,87 @@ def write_report(mode: str, elapsed: float, n_swept: int) -> Path:
     return report_path
 
 
+def test_identity_gate():
+    section("identity_gate.py — TOTP unlock, idle expiry, recall filtering")
+    import subprocess
+    import identity_gate as ig
+
+    check("totp() matches the RFC 6238 SHA1 test vector (T=59 -> 287082)",
+          ig.totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59 // 30) == "287082")
+
+    # The real secret/state (if Andrew has run `setup`) are backed up and
+    # restored, same pattern as test_recall_hook()'s session cache -- the hook
+    # subprocess below reads the real paths, so they can't just be redirected.
+    backups = {p: p.read_bytes() for p in (ig.SECRET_FILE, ig.STATE_FILE) if p.exists()}
+    real_sensitive = ig.SENSITIVE_TOPICS
+    marker_id = None
+    try:
+        for p in (ig.SECRET_FILE, ig.STATE_FILE):
+            p.unlink(missing_ok=True)
+        check("gate is inert with no secret configured (unlocked, no status line)",
+              ig.is_unlocked() and ig.handle_prompt("regression-test-ig-0", "hello") == {"context": ""})
+
+        secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+        ig._write_private(ig.SECRET_FILE, {"secret": secret, "last_counter": -1})
+        now = time.time()
+        code = ig.totp(secret, int(now // ig.TOTP_STEP))
+        sid = "regression-test-ig-1"
+
+        out = ig.handle_prompt(sid, "what's up", now)
+        check("unverified session gets the NOT VERIFIED status line", "NOT VERIFIED" in out.get("context", ""))
+        check("locked_topics() returns SENSITIVE_TOPICS while unverified", ig.locked_topics() == set(ig.SENSITIVE_TOPICS))
+
+        check("wrong code is blocked and not accepted",
+              ig.handle_prompt(sid, "unlock 000000" if code != "000000" else "unlock 111111", now) == {"block": "Identity: code not accepted."})
+        out = ig.handle_prompt(sid, f"unlock {code}", now)
+        check("correct code is blocked (never reaches the model) and verifies", "verified" in out.get("block", ""))
+        check("session is unlocked after a valid code", ig.is_unlocked(now))
+        check("verified session gets the VERIFIED status line", "VERIFIED —" in ig.handle_prompt(sid, "hi", now)["context"])
+
+        check("a used code can't be replayed", not ig.verify_code(code, now))
+
+        other = ig.handle_prompt("regression-test-ig-2", "hi", now)
+        check("a different session is NOT unlocked by another session's verification",
+              "NOT VERIFIED" in other["context"] and not ig.is_unlocked(now))
+
+        later = now + ig.IDLE_TIMEOUT + 60
+        out = ig.handle_prompt(sid, "back again", later)
+        check("verification expires after IDLE_TIMEOUT and says so", "EXPIRED" in out["context"] and not ig.is_unlocked(later))
+
+        ig.handle_prompt(sid, f"unlock {ig.totp(secret, int(later // ig.TOTP_STEP))}", later)
+        ig.handle_prompt(sid, "lock", later)
+        check("`lock` un-verifies the session", not ig.is_unlocked(later))
+
+        # recall() filtering, at the code level: make the regression topic "sensitive"
+        ig.SENSITIVE_TOPICS = {REGRESSION_TOPIC_PREFIX}
+        marker_id = ms.jot("Regression identity gate marker zzzidentitygatemarkerzzz.", topic_hint=REGRESSION_TOPIC_PREFIX)
+        q = "zzzidentitygatemarkerzzz regression identity gate marker"
+        check("recall() hides a sensitive topic while locked", not any(h["id"] == marker_id for h in ms.recall(q, n_results=5)))
+        assoc = ms.recall_associative(q)
+        check("recall_associative() hides a sensitive topic while locked",
+              not any(h["id"] == marker_id for h in assoc["confident"] + assoc["activated"]))
+        # the unlock at `later` advanced last_counter ~2h into the future; reset it
+        # so a code for the real current time isn't (correctly) refused as a replay
+        ig._write_private(ig.SECRET_FILE, {"secret": secret, "last_counter": -1})
+        t = time.time()
+        ig.handle_prompt(sid, f"unlock {ig.totp(secret, int(t // ig.TOTP_STEP))}", t)
+        check("recall() returns the sensitive topic once unlocked", any(h["id"] == marker_id for h in ms.recall(q, n_results=5)))
+
+        # Through the real hook process: unlock/lock must come back as a block decision
+        payload = json.dumps({"session_id": "regression-test-ig-3", "prompt": "lock", "cwd": "/tmp/regressionhooktest"})
+        proc = subprocess.run([sys.executable, str(ROOT / "recall_hook.py")], input=payload, capture_output=True, text=True, timeout=30)
+        check("recall_hook.py blocks a `lock` prompt", '"decision": "block"' in proc.stdout, proc.stdout[:120])
+    finally:
+        ig.SENSITIVE_TOPICS = real_sensitive
+        if marker_id:
+            ms.purge(marker_id)
+        for p in (ig.SECRET_FILE, ig.STATE_FILE):
+            p.unlink(missing_ok=True)
+        for p, data in backups.items():
+            p.write_bytes(data)
+            p.chmod(0o600)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--quick", action="store_true", help="skip the slow/costly checks that require a live claude -p call")
@@ -885,6 +966,7 @@ def main():
             test_session_end_capture_live()
 
         test_recall_hook()  # local-only (recall() under the hood), runs in both modes
+        test_identity_gate()  # local-only, runs in both modes
     finally:
         n_swept = final_sweep()
 
